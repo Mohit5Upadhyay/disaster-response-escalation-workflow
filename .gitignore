@@ -1,0 +1,21 @@
+# Kestra secrets
+*.env
+secrets/
+
+# Local development files
+.idea/
+.vscode/
+*.pyc
+__pycache__/
+
+# Dependency directories
+node_modules/
+.venv/
+venv/
+
+# Build outputs
+dist/
+build/
+
+# Log files
+*.log

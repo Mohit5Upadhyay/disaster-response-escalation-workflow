@@ -1,0 +1,764 @@
+id: dsie-disaster-intelligence-escalation
+namespace: ai.disaster
+
+description: |
+  DSIE — Disaster Signal Intelligence & Emergency Escalation
+
+  Real-time AI-powered disaster intelligence orchestration workflow.
+
+labels:
+  project: dsie
+  orchestration: kestra
+  category: disaster-intelligence
+
+inputs:
+
+  - id: github_pat
+    type: STRING
+    required: true
+
+  - id: recipient_email
+    type: STRING
+    required: true
+
+  - id: sender_email
+    type: STRING
+    required: true
+
+  - id: sender_password
+    type: STRING
+    required: true
+
+variables:
+  github_model_url: "https://models.inference.ai.azure.com/chat/completions"
+
+triggers:
+
+  - id: realtime_monitor
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/15 * * * *"
+    timezone: "Asia/Kolkata"
+
+tasks:
+
+  # =========================================================
+  # START
+  # =========================================================
+
+  - id: workflow_started
+    type: io.kestra.plugin.core.log.Log
+
+    message: |
+      🚨 DSIE EXECUTION STARTED
+      Execution: {{ execution.id }}
+
+  # =========================================================
+  # COLLECT DISASTER SIGNALS
+  # =========================================================
+
+  - id: collect_disaster_signals
+    type: io.kestra.plugin.scripts.python.Commands
+
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+
+    containerImage: python:3.12
+
+    beforeCommands:
+      - pip install requests feedparser
+
+    commands:
+      - |
+        cat << 'EOF' > collect.py
+
+        import json
+        import requests
+        import feedparser
+
+        incidents = []
+
+        # =====================================================
+        # GDACS
+        # =====================================================
+
+        try:
+
+            gdacs = feedparser.parse(
+                "https://www.gdacs.org/xml/rss.xml"
+            )
+
+            for entry in gdacs.entries[:5]:
+
+                title = entry.get("title", "")
+                summary = entry.get("summary", "")
+
+                category = "Disaster"
+
+                lower = title.lower()
+
+                if "earthquake" in lower:
+                    category = "Earthquake"
+
+                elif "flood" in lower:
+                    category = "Flood"
+
+                elif "cyclone" in lower:
+                    category = "Cyclone"
+
+                elif "wildfire" in lower:
+                    category = "Wildfire"
+
+                incidents.append({
+
+                    "source": "GDACS",
+                    "title": title,
+                    "summary": summary[:400],
+                    "category": category,
+                    "location": title,
+                    "url": entry.get("link", "")
+
+                })
+
+        except Exception as e:
+            print(e)
+
+        # =====================================================
+        # USGS EARTHQUAKE FEED
+        # =====================================================
+
+        try:
+
+            usgs = requests.get(
+                "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/significant_day.geojson",
+                timeout=20
+            ).json()
+
+            for feature in usgs["features"][:5]:
+
+                props = feature["properties"]
+
+                coords = feature["geometry"]["coordinates"]
+
+                lon = coords[0]
+                lat = coords[1]
+
+                incidents.append({
+
+                    "source": "USGS",
+                    "title": props.get("title", ""),
+                    "summary": props.get("place", ""),
+                    "category": "Earthquake",
+                    "location": props.get("place", ""),
+                    "lat": lat,
+                    "lon": lon,
+                    "magnitude": props.get("mag", 0),
+                    "url": props.get("url", "")
+
+                })
+
+        except Exception as e:
+            print(e)
+
+        # =====================================================
+        # RELIEFWEB
+        # =====================================================
+
+        try:
+
+            relief = feedparser.parse(
+                "https://reliefweb.int/updates/rss.xml"
+            )
+
+            for entry in relief.entries[:10]:
+
+                incidents.append({
+
+                    "source": "ReliefWeb",
+                    "title": entry.get("title", ""),
+                    "summary": entry.get("summary", "")[:400],
+                    "category": "Humanitarian Crisis",
+                    "location": entry.get("title", ""),
+                    "url": entry.get("link", "")
+
+                })
+
+        except Exception as e:
+            print(e)
+
+        # =====================================================
+        # PRIORITY ENGINE
+        # =====================================================
+
+        processed = []
+
+        for item in incidents:
+
+            score = 0
+
+            category = item.get("category", "")
+
+            if category == "Earthquake":
+                score += 10
+
+            elif category == "Flood":
+                score += 8
+
+            elif category == "Cyclone":
+                score += 9
+
+            elif category == "Wildfire":
+                score += 8
+
+            elif category == "Humanitarian Crisis":
+                score += 6
+
+            magnitude = item.get("magnitude", 0)
+
+            if magnitude and magnitude >= 7:
+                score += 10
+
+            elif magnitude and magnitude >= 5:
+                score += 5
+
+            if score >= 18:
+
+                priority = "CRITICAL"
+                color = "#dc2626"
+
+            elif score >= 12:
+
+                priority = "HIGH"
+                color = "#f97316"
+
+            elif score >= 8:
+
+                priority = "MEDIUM"
+                color = "#eab308"
+
+            else:
+
+                priority = "LOW"
+                color = "#16a34a"
+
+            item["priority"] = priority
+            item["priority_score"] = score
+            item["color"] = color
+
+            processed.append(item)
+
+        processed.sort(
+            key=lambda x: x["priority_score"],
+            reverse=True
+        )
+
+        final = processed[:8]
+
+        with open("validated_incidents.json", "w") as f:
+            json.dump(final, f, indent=2)
+
+        print(f"INCIDENTS: {len(final)}")
+
+        EOF
+
+        python collect.py
+
+    outputFiles:
+      - validated_incidents.json
+
+  # =========================================================
+  # AI STRUCTURED INTELLIGENCE
+  # =========================================================
+
+  - id: ai_emergency_intelligence
+    type: io.kestra.plugin.core.http.Request
+
+    method: POST
+
+    uri: "{{ vars.github_model_url }}"
+
+    headers:
+      Content-Type: application/json
+      Authorization: "Bearer {{ inputs.github_pat }}"
+
+    body: |
+      {
+        "messages": [
+          {
+            "role": "system",
+            "content": " Return ONLY valid JSON array. STRICTLY include ONLY real-world active disaster incidents. DO NOT include: - funding reports - policy updates - newsletters - aid reports - humanitarian summaries - informational content - displacement-only reports VALID INCIDENTS: - Earthquake - Flood - Cyclone - Wildfire - Fire - Volcano - Tsunami - Landslide - Storm - Explosion - Emergency Evacuation Extract: - incident_type - category - city - state - country - latitude - longitude - priority - severity_score - ai_insight - impact_assessment - required_action - escalation_status Rules: - severity_score must be out of 100 - infer location carefully - NEVER use Unknown - required_action must be operational - impact_assessment must explain real-world impact - ai_insight must explain seriousness - return JSON only " },
+          {
+            "role": "user",
+            "content": {{ read(outputs.collect_disaster_signals.outputFiles['validated_incidents.json']) | json }}
+          }
+        ],
+        "temperature": 0.2,
+        "top_p": 1.0,
+        "model": "gpt-4o"
+      }
+
+  # =====================================================
+  # GENERATE INCIDENT DASHBOARD CARDS
+  # =====================================================
+
+  - id: generate_dashboard_cards
+    type: io.kestra.plugin.scripts.python.Commands
+
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+
+    containerImage: python:3.12
+
+    inputFiles:
+      ai_response.json: "{{ outputs.ai_emergency_intelligence.body }}"
+
+    commands:
+      - |
+        python - << 'EOF'
+
+        import json
+        import html
+        import urllib.parse
+        import re
+
+        # =====================================================
+        # LOAD AI RESPONSE
+        # =====================================================
+
+        with open("ai_response.json") as f:
+            raw = json.load(f)
+
+        content = raw["choices"][0]["message"]["content"]
+
+        # =====================================================
+        # CLEAN RESPONSE
+        # =====================================================
+
+        content = content.strip()
+
+        content = re.sub(
+            r"^```json",
+            "",
+            content
+        )
+
+        content = re.sub(
+            r"^```",
+            "",
+            content
+        )
+
+        content = re.sub(
+            r"```$",
+            "",
+            content
+        )
+
+        content = content.strip()
+
+        # =====================================================
+        # SAFE JSON PARSING
+        # =====================================================
+
+        try:
+
+            incidents = json.loads(content)
+
+        except Exception as e:
+
+            print("JSON PARSE ERROR")
+            print(content)
+
+            incidents = []
+
+        # =====================================================
+        # ENSURE LIST
+        # =====================================================
+
+        if not isinstance(incidents, list):
+            incidents = []
+
+        dashboard = ""
+
+        # =====================================================
+        # GENERATE INCIDENT CARDS
+        # =====================================================
+
+        for item in incidents:
+
+            priority = item.get("priority", "LOW")
+
+            # =====================================================
+            # PRIORITY COLORS
+            # =====================================================
+
+            if priority == "CRITICAL":
+                color = "#dc2626"
+
+            elif priority == "HIGH":
+                color = "#f97316"
+
+            elif priority == "MEDIUM":
+                color = "#eab308"
+
+            else:
+                color = "#16a34a"
+
+            # =====================================================
+            # LOCATION
+            # =====================================================
+
+            city = item.get("city", "")
+            state = item.get("state", "")
+            country = item.get("country", "")
+
+            latitude = item.get("latitude")
+            longitude = item.get("longitude")
+
+            location_parts = []
+
+            if city and city.strip():
+                location_parts.append(city.strip())
+
+            if state and state.strip():
+                location_parts.append(state.strip())
+
+            if country and country.strip():
+                location_parts.append(country.strip())
+
+            location = ", ".join(location_parts)
+
+            if not location:
+                location = "Geo-location Available via Incident Source"
+
+            # =====================================================
+            # GOOGLE MAPS
+            # =====================================================
+
+            map_link = ""
+
+            if latitude and longitude:
+
+                map_link = (
+                    f"https://www.google.com/maps?q={latitude},{longitude}"
+                )
+
+            elif location and "Geo-location" not in location:
+
+                encoded = urllib.parse.quote(location)
+
+                map_link = (
+                    f"https://www.google.com/maps/search/?api=1&query={encoded}"
+                )
+
+            # =====================================================
+            # MAP BUTTON
+            # =====================================================
+
+            map_button = ""
+
+            if map_link:
+
+                map_button = f'''
+                <a href="{map_link}"
+                style="
+                  display:inline-block;
+                  margin-top:14px;
+                  padding:10px 16px;
+                  background:#2563eb;
+                  color:white;
+                  text-decoration:none;
+                  border-radius:8px;
+                  font-size:13px;
+                  font-weight:bold;
+                ">
+                  🗺 Open Google Maps
+                </a>
+                '''
+
+            # =====================================================
+            # SAFE HTML
+            # =====================================================
+
+            incident_type = html.escape(
+                str(item.get("incident_type", "Emergency Incident"))
+            )
+
+            category = html.escape(
+                str(item.get("category", "Disaster"))
+            )
+
+            severity = html.escape(
+                str(item.get("severity_score", "N/A"))
+            )
+
+            ai_insight = html.escape(
+                str(item.get("ai_insight", ""))
+            )
+
+            impact = html.escape(
+                str(item.get("impact_assessment", ""))
+            )
+
+            action = html.escape(
+                str(item.get("required_action", ""))
+            )
+
+            escalation = html.escape(
+                str(item.get("escalation_status", ""))
+            )
+
+            # =====================================================
+            # CARD HTML
+            # =====================================================
+
+            dashboard += f"""
+
+            <div style="
+              background:white;
+              border-left:6px solid {color};
+              border-radius:16px;
+              padding:24px;
+              margin-bottom:26px;
+              box-shadow:0 2px 14px rgba(0,0,0,0.06);
+            ">
+
+              <div style="
+                display:flex;
+                justify-content:space-between;
+                align-items:center;
+                flex-wrap:wrap;
+                gap:12px;
+                margin-bottom:18px;
+              ">
+
+                <div style="
+                  font-size:24px;
+                  font-weight:bold;
+                  color:#0f172a;
+                ">
+                  🚨 {incident_type}
+                </div>
+
+                <div style="
+                  background:{color};
+                  color:white;
+                  padding:8px 14px;
+                  border-radius:999px;
+                  font-size:12px;
+                  font-weight:bold;
+                ">
+                  {priority}
+                </div>
+
+              </div>
+
+              <div style="
+                line-height:2;
+                color:#334155;
+                font-size:14px;
+              ">
+
+                <strong>🌋 Category:</strong>
+                {category}<br>
+
+                <strong>📍 Location:</strong>
+                {location}<br>
+
+                <strong>🔥 Severity Score:</strong>
+                {severity} / 100<br><br>
+
+                <strong>🧠 AI Intelligence Insight:</strong><br>
+                {ai_insight}<br><br>
+
+                <strong>⚠ Operational Impact Assessment:</strong><br>
+                {impact}<br><br>
+
+                <strong>🚑 Recommended Emergency Actions:</strong><br>
+                {action}<br><br>
+
+                <strong>📡 Escalation Readiness Status:</strong><br>
+                {escalation}<br>
+
+                {map_button}
+
+              </div>
+
+            </div>
+
+            """
+
+        # =====================================================
+        # EMPTY STATE
+        # =====================================================
+
+        if not dashboard:
+
+            dashboard = """
+
+            <div style="
+              background:white;
+              border-radius:16px;
+              padding:30px;
+              text-align:center;
+              color:#475569;
+              font-size:16px;
+            ">
+
+              No active disaster incidents detected in current intelligence feeds.
+
+            </div>
+
+            """
+
+        # =====================================================
+        # WRITE OUTPUT
+        # =====================================================
+
+        with open("incident_cards.html", "w") as f:
+            f.write(dashboard)
+
+        print("Dashboard generated successfully.")
+
+        EOF
+
+    outputFiles:
+      - incident_cards.html
+
+
+
+
+  # =========================================================
+  # SEND EMAIL DASHBOARD
+  # =========================================================
+
+  - id: send_dashboard_email
+    type: io.kestra.plugin.email.MailSend
+
+    host: smtp.gmail.com
+    port: 465
+
+    username: "{{ inputs.sender_email }}"
+    password: "{{ inputs.sender_password }}"
+
+    from: "{{ inputs.sender_email }}"
+    to: "{{ inputs.recipient_email }}"
+
+    subject: "🚨 DSIE Emergency Disaster Intelligence Dashboard"
+
+    transportStrategy: SMTPS
+
+    htmlTextContent: |
+
+      <!DOCTYPE html>
+
+      <html>
+
+      <body style="
+        margin:0;
+        padding:30px;
+        background:#f1f5f9;
+        font-family:Arial,sans-serif;
+      ">
+
+      <div style="
+        max-width:1050px;
+        margin:auto;
+        background:white;
+        border-radius:24px;
+        overflow:hidden;
+        box-shadow:0 12px 40px rgba(0,0,0,0.08);
+      ">
+
+        <!-- HEADER -->
+
+        <div style="
+          background:#0f172a;
+          color:white;
+          padding:42px;
+        ">
+
+          <div style="
+            font-size:38px;
+            font-weight:bold;
+          ">
+            🚨 DSIE Emergency Dashboard
+          </div>
+
+          <div style="
+            margin-top:16px;
+            color:#cbd5e1;
+            line-height:1.9;
+            font-size:15px;
+          ">
+
+            Real-time calibrated emergency intelligence for rapid response coordination.
+
+          </div>
+
+        </div>
+
+        <!-- INCIDENT DASHBOARD -->
+
+        <div style="
+          padding:36px;
+        ">
+
+          {{ read(outputs.generate_dashboard_cards.outputFiles['incident_cards.html']) }}
+
+        </div>
+
+        <!-- FOOTER -->
+
+        <div style="
+          padding:38px 40px;
+          border-top:1px solid #e2e8f0;
+          background:#ffffff;
+          text-align:center;
+        ">
+
+          <div style="
+            font-size:26px;
+            font-weight:bold;
+            color:#0f172a;
+            letter-spacing:1px;
+          ">
+            DSIE
+          </div>
+
+          <div style="
+            margin-top:16px;
+            color:#475569;
+            line-height:2;
+            font-size:14px;
+          ">
+
+            Disaster Signal Intelligence & Emergency Escalation Workflow<br><br>
+
+            <strong>
+              Quick Calibrated Emergency Response Saves Lives.
+            </strong><br>
+
+            Because Every Life Matters. 🚨<br><br>
+
+            Powered by Kestra × WeMakeDevs
+
+          </div>
+
+        </div>
+
+      </div>
+
+      </body>
+
+      </html>
+
+  # =========================================================
+  # COMPLETE
+  # =========================================================
+
+  - id: workflow_completed
+    type: io.kestra.plugin.core.log.Log
+
+    message: |
+      ✅ DSIE EXECUTION COMPLETED
+      Execution: {{ execution.id }}
